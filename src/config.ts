@@ -23,6 +23,7 @@ export interface Config {
   modelLabel: string | undefined
   variant: string | undefined
   timeoutMs: number
+  primaryTimeoutMs: number
   userMessageCount: number
   shadow: boolean
   sessionApprovals: boolean
@@ -39,12 +40,24 @@ export function parseConfig(options: Readonly<Record<string, unknown>>): Config 
   const modelValue = options.model
   const variant = parseVariant(options.variant)
   const model = parseModel(modelValue, variant)
+  const timeoutMs = boundedInteger(options.timeoutMs, DEFAULT_TIMEOUT_MS, 100, 30_000, "timeoutMs")
 
   return {
     model,
     modelLabel: typeof modelValue === "string" ? modelValue : undefined,
     variant,
-    timeoutMs: boundedInteger(options.timeoutMs, DEFAULT_TIMEOUT_MS, 100, 30_000, "timeoutMs"),
+    timeoutMs,
+    // The primary reviewer candidate gets only this budget when a fallback
+    // candidate exists; raising it to timeoutMs keeps both attempts equal.
+    // The floor tracks the default so a shortened total budget (timeoutMs <
+    // 2000) cannot produce an empty or self-violating range.
+    primaryTimeoutMs: boundedInteger(
+      options.primaryTimeoutMs,
+      Math.floor(timeoutMs / 2),
+      Math.min(1000, Math.floor(timeoutMs / 2)),
+      timeoutMs,
+      "primaryTimeoutMs",
+    ),
     userMessageCount: boundedInteger(
       options.userMessageCount,
       DEFAULT_USER_MESSAGE_COUNT,

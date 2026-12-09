@@ -402,8 +402,12 @@ async function modelDecision(
     writeDiagnostic(config, {
       ...diagnostic, timestamp: new Date().toISOString(), event: "model_attempt",
     })
+    // Only a primary with a fallback behind it gets the shortened budget; a
+    // sole candidate keeps the full timeout so the early switch cannot turn
+    // a slow-but-working review into a hard failure.
+    const attemptTimeoutMs = index === 0 && candidates.length > 1 ? config.primaryTimeoutMs : config.timeoutMs
     try {
-      const decision = await singleModelDecision(client, config, input, parentSignal, model)
+      const decision = await singleModelDecision(client, input, parentSignal, model, attemptTimeoutMs)
       writeDiagnostic(config, {
         ...diagnostic, timestamp: new Date().toISOString(), event: "model_decision", decision: decision.kind,
       })
@@ -425,18 +429,20 @@ async function modelDecision(
  * Tries the dedicated reviewer model first and falls back to the requesting
  * session's model once when that model times out, errors, or returns an
  * invalid decision. A valid deny verdict is authoritative and never retried
- * on another model. Each attempt receives the full timeout budget so a slow
- * primary does not consume the fallback's window.
+ * on another model. When a fallback candidate exists, only the primary
+ * attempt receives the shortened primaryTimeoutMs budget so a slow primary
+ * hands off early; the fallback (and any sole candidate) keeps the full
+ * timeoutMs budget.
  */
 async function singleModelDecision(
   client: ReviewerClient,
-  config: Config,
   input: Awaited<ReturnType<typeof collectReviewInput>>,
   parentSignal: AbortSignal,
   model: ReviewModel,
+  timeoutMs: number,
 ): Promise<Decision> {
   const timeout = new AbortController()
-  const timer = setTimeout(() => timeout.abort("review timed out"), config.timeoutMs)
+  const timer = setTimeout(() => timeout.abort("review timed out"), timeoutMs)
   const abort = () => timeout.abort(parentSignal.reason)
   parentSignal.addEventListener("abort", abort, { once: true })
   let rejectOnAbort!: () => void

@@ -242,6 +242,53 @@ describe("installReviewer", () => {
     }
   })
 
+  test("hands off to the fallback model when the primary exceeds its shortened budget", async () => {
+    const app = harness({ model: "reviewer/fast", timeoutMs: 2_000, primaryTimeoutMs: 1_000 })
+    const models: Parameters<ReviewerClient["generate"]>[0]["model"][] = []
+    app.client.generate = async ({ model, signal }) => {
+      models.push(model)
+      if (model.providerID === "reviewer") {
+        await new Promise<void>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("Aborted")), { once: true })
+        })
+      }
+      return { decision: "allow", reasonCode: "requested_action", reason: "The user requested this action." }
+    }
+    app.requests.push(request("git push origin feature"))
+    const dispose = installReviewer(app.context, { client: app.client })
+    try {
+      app.emit("permission.v2.asked", app.requests[0])
+      await new Promise((resolve) => setTimeout(resolve, 1_400))
+      expect(models).toEqual([
+        { providerID: "reviewer", id: "fast" },
+        { providerID: "example", id: "main" },
+      ])
+      expect(app.replies.map((reply) => reply.reply)).toEqual(["once"])
+    } finally {
+      dispose()
+    }
+  })
+
+  test("keeps the full budget when the reviewer model has no fallback candidate", async () => {
+    const app = harness({ model: "example/main", timeoutMs: 3_000, primaryTimeoutMs: 1_000 })
+    let calls = 0
+    app.client.generate = async () => {
+      calls++
+      await new Promise((resolve) => setTimeout(resolve, 1_400))
+      return { decision: "allow", reasonCode: "requested_action", reason: "The user requested this action." }
+    }
+    app.requests.push(request("git push origin feature"))
+    const dispose = installReviewer(app.context, { client: app.client })
+    try {
+      app.emit("permission.v2.asked", app.requests[0])
+      await new Promise((resolve) => setTimeout(resolve, 2_000))
+      expect(calls).toBe(1)
+      expect(app.replies.map((reply) => reply.reply)).toEqual(["once"])
+    } finally {
+      dispose()
+    }
+  })
+
   test("truncates an over-long reviewer reason instead of failing the review", async () => {
     const app = harness({ model: "reviewer/fast" })
     app.client.generate = async () => ({

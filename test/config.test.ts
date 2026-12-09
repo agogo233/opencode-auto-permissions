@@ -10,6 +10,7 @@ describe("parseConfig", () => {
       modelLabel: "cloudflare-workers-ai/@cf/deepseek-ai/deepseek-v4-flash-0731",
       variant: undefined,
       timeoutMs: 30_000,
+      primaryTimeoutMs: 15_000,
       userMessageCount: 8,
       shadow: false,
       sessionApprovals: true,
@@ -89,6 +90,23 @@ describe("parseConfig", () => {
     expect(parseConfig({ model: "a/b", readOnlyRoots: [] }).readOnlyRoots).toEqual([])
     expect(() => parseConfig({ model: "a/b", readOnlyRoots: [1] })).toThrow(/readOnlyRoots/)
     expect(() => parseConfig({ model: "a/b", readOnlyRoots: "nope" })).toThrow(/readOnlyRoots/)
+  })
+
+  test("derives the primary timeout from the total budget and bounds overrides", () => {
+    expect(parseConfig({}).primaryTimeoutMs).toBe(15_000)
+    expect(parseConfig({ timeoutMs: 20_000 }).primaryTimeoutMs).toBe(10_000)
+    expect(parseConfig({ timeoutMs: 20_000, primaryTimeoutMs: 5_000 }).primaryTimeoutMs).toBe(5_000)
+    expect(parseConfig({ timeoutMs: 20_000, primaryTimeoutMs: 20_000 }).primaryTimeoutMs).toBe(20_000)
+    expect(() => parseConfig({ primaryTimeoutMs: 999 })).toThrow(/primaryTimeoutMs/)
+    expect(() => parseConfig({ primaryTimeoutMs: 30_001 })).toThrow(/primaryTimeoutMs/)
+  })
+
+  test("keeps the primary timeout range coherent for shortened total budgets", () => {
+    expect(parseConfig({ timeoutMs: 100 }).primaryTimeoutMs).toBe(50)
+    expect(parseConfig({ timeoutMs: 100, primaryTimeoutMs: 100 }).primaryTimeoutMs).toBe(100)
+    expect(parseConfig({ timeoutMs: 1_500 }).primaryTimeoutMs).toBe(750)
+    expect(parseConfig({ timeoutMs: 1_500, primaryTimeoutMs: 1_500 }).primaryTimeoutMs).toBe(1_500)
+    expect(() => parseConfig({ timeoutMs: 1_500, primaryTimeoutMs: 749 })).toThrow(/primaryTimeoutMs/)
   })
 
   test("enables bounded diagnostics with a default or explicit path", () => {

@@ -2,7 +2,7 @@
 
 [![release](https://img.shields.io/github/v/release/hueyexe/opencode-auto-permissions.svg)](https://github.com/hueyexe/opencode-auto-permissions/releases)
 [![npm](https://img.shields.io/npm/v/opencode-auto-permissions.svg)](https://www.npmjs.com/package/opencode-auto-permissions)
-[![tests](https://img.shields.io/badge/tests-185%20passing-brightgreen.svg)](./test)
+[![tests](https://img.shields.io/badge/tests-189%20passing-brightgreen.svg)](./test)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-blue.svg)](./tsconfig.json)
 [![OpenCode](https://img.shields.io/badge/OpenCode-stable%20%2B%20V2-blue.svg)](./docs/COMPATIBILITY_SPIKE.md)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
@@ -86,7 +86,7 @@ For each supported permission request, Auto Permissions combines deterministic s
 - External-directory boundaries are not treated as sensitive by default: ordinary project, tool, cache, log, state, temporary, and worktree paths are approved unless the target or operation presents a concrete hazard.
 - Broad boundary globs such as `/tmp/*` are not treated as the requested scope when the tool input identifies a precise target; the reviewer evaluates the actual operation and latest user request.
 - The reviewer is tuned for unattended agents: it defaults to approval when an action reasonably serves the task and uses `ask` only as a last resort.
-- If a dedicated reviewer model times out, errors, or returns an invalid decision, the plugin tries the requesting session's model once, preserving that session model's variant. It does not retry the same provider/model, and a valid denial never triggers fallback. If no fallback is available or both attempts fail, the request is rejected automatically and the main agent receives guidance to continue with a narrower or lower-risk step.
+- If a dedicated reviewer model times out, errors, or returns an invalid decision, the plugin tries the requesting session's model once, preserving that session model's variant. By default the primary gets half of the total budget (`primaryTimeoutMs`) when a fallback exists, so a slow primary hands off early instead of waiting out the full window. It does not retry the same provider/model, and a valid denial never triggers fallback. If no fallback is available or both attempts fail, the request is rejected automatically and the main agent receives guidance to continue with a narrower or lower-risk step.
 - Reviewer sessions are hidden, have no tools, and deny all permissions.
 - Only a small, recent window of relevant user context is sent for review.
 - Plugin-authored denial continuations are excluded from that context so an earlier verdict cannot become a self-reinforcing human instruction.
@@ -133,7 +133,8 @@ The plugin tuple accepts these options:
 | `sessionResultCache` | `true` | Reuse an approved model decision for an identical repeated request within the same session instead of re-querying the model. Denials are never cached. Set `false` to re-review every request. |
 | `sshKeyGuard` | `true` | Reject commands and file reads that reference SSH private key material without model review. Set `false` to route these requests to the reviewer instead. |
 | `readOnlyRoots` | `/tmp`, `~/.cache`, `~/go/pkg/mod`, `~/.bun/install/cache`, and the plugins' own state/log directories | Roots for the read-only external-directory fast path. `~` expands to the user's home directory. A request is approved without model review only when a read-only tool targets values that all stay inside one of these roots and no value is sensitive or SSH key material. The check is string-based: a symlink created inside a root that points outside it is not resolved (creating such a symlink still requires a reviewed command). Set `false` (or an empty array) to route every external-directory request to the reviewer. |
-| `timeoutMs` | `30000` | Per-model timeout from 100 to 30,000 milliseconds. A fallback gets its own budget, so two model attempts can take up to 60 seconds at the default (plus context/reply overhead). |
+| `timeoutMs` | `30000` | Per-model timeout from 100 to 30,000 milliseconds. The primary attempt defaults to half of this when a fallback model exists, so two model attempts take at most 45 seconds at the default (plus context/reply overhead); they take up to 60 seconds when `primaryTimeoutMs` equals `timeoutMs`. |
+| `primaryTimeoutMs` | Half of `timeoutMs` (15000) | Shortened budget for the primary reviewer candidate when a fallback model is available: if the primary does not answer in time, the session model is tried instead of waiting out the full budget. Valid from the built-in default (half the budget, capped at 1000 ms) up to `timeoutMs`; setting it equal to `timeoutMs` keeps both attempts equal. A sole candidate (no fallback) always keeps the full `timeoutMs` budget. |
 | `userMessageCount` | `8` | Recent user messages included in review context, from 1 to 20. |
 | `shadow` | `false` | Evaluate and record decisions without replying to permission requests. |
 | `runtime` | `"auto"` | Diagnostics override: `"auto"`, `"stable"`, or `"v2"`. Leave this on `"auto"` in normal use. |

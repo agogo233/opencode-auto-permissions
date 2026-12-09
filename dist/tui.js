@@ -438,11 +438,13 @@ function parseConfig(options) {
   const modelValue = options.model;
   const variant = parseVariant(options.variant);
   const model = parseModel(modelValue, variant);
+  const timeoutMs = boundedInteger(options.timeoutMs, DEFAULT_TIMEOUT_MS, 100, 30000, "timeoutMs");
   return {
     model,
     modelLabel: typeof modelValue === "string" ? modelValue : undefined,
     variant,
-    timeoutMs: boundedInteger(options.timeoutMs, DEFAULT_TIMEOUT_MS, 100, 30000, "timeoutMs"),
+    timeoutMs,
+    primaryTimeoutMs: boundedInteger(options.primaryTimeoutMs, Math.floor(timeoutMs / 2), Math.min(1000, Math.floor(timeoutMs / 2)), timeoutMs, "primaryTimeoutMs"),
     userMessageCount: boundedInteger(options.userMessageCount, DEFAULT_USER_MESSAGE_COUNT, 1, 20, "userMessageCount"),
     shadow: options.shadow === true,
     sessionApprovals: options.sessionApprovals !== false,
@@ -1381,8 +1383,9 @@ async function modelDecision(context, client, config, input, parentSignal) {
       timestamp: new Date().toISOString(),
       event: "model_attempt"
     });
+    const attemptTimeoutMs = index === 0 && candidates.length > 1 ? config.primaryTimeoutMs : config.timeoutMs;
     try {
-      const decision = await singleModelDecision(client, config, input, parentSignal, model);
+      const decision = await singleModelDecision(client, input, parentSignal, model, attemptTimeoutMs);
       writeDiagnostic(config, {
         ...diagnostic,
         timestamp: new Date().toISOString(),
@@ -1405,9 +1408,9 @@ async function modelDecision(context, client, config, input, parentSignal) {
   }
   throw lastError;
 }
-async function singleModelDecision(client, config, input, parentSignal, model) {
+async function singleModelDecision(client, input, parentSignal, model, timeoutMs) {
   const timeout = new AbortController;
-  const timer = setTimeout(() => timeout.abort("review timed out"), config.timeoutMs);
+  const timer = setTimeout(() => timeout.abort("review timed out"), timeoutMs);
   const abort = () => timeout.abort(parentSignal.reason);
   parentSignal.addEventListener("abort", abort, { once: true });
   let rejectOnAbort;
