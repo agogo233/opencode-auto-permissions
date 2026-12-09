@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test"
+import { homedir } from "node:os"
+import { join } from "node:path"
 import { parseConfig } from "../src/config.ts"
 
 describe("parseConfig", () => {
@@ -11,8 +13,21 @@ describe("parseConfig", () => {
       userMessageCount: 8,
       shadow: false,
       sessionApprovals: true,
+      sessionResultCache: true,
+      sshKeyGuard: true,
+      readOnlyRoots: [
+        "/tmp",
+        join(homedir(), ".cache"),
+        join(homedir(), "go", "pkg", "mod"),
+        join(homedir(), ".bun", "install", "cache"),
+        join(homedir(), ".local", "share", "opencode-task-monitor"),
+        join(homedir(), ".local", "share", "opencode-working-memory"),
+        join(homedir(), ".local", "state", "opencode", "auto-permissions"),
+      ],
       runtime: "auto",
       diagnosticsPath: undefined,
+      retainDays: 30,
+      maxBytes: 100 * 1024 * 1024,
     })
   })
 
@@ -57,9 +72,39 @@ describe("parseConfig", () => {
     expect(parseConfig({ model: "a/b", sessionApprovals: false }).sessionApprovals).toBeFalse()
   })
 
+  test("allows the session result cache to be disabled", () => {
+    expect(parseConfig({ model: "a/b" }).sessionResultCache).toBeTrue()
+    expect(parseConfig({ model: "a/b", sessionResultCache: false }).sessionResultCache).toBeFalse()
+  })
+
+  test("allows the SSH key guard to be disabled", () => {
+    expect(parseConfig({ model: "a/b" }).sshKeyGuard).toBeTrue()
+    expect(parseConfig({ model: "a/b", sshKeyGuard: false }).sshKeyGuard).toBeFalse()
+  })
+
+  test("supports overriding or disabling the read-only root list", () => {
+    expect(parseConfig({ model: "a/b", readOnlyRoots: ["/data"] }).readOnlyRoots).toEqual(["/data"])
+    expect(parseConfig({ model: "a/b", readOnlyRoots: ["~/x"] }).readOnlyRoots).toEqual([join(homedir(), "x")])
+    expect(parseConfig({ model: "a/b", readOnlyRoots: false }).readOnlyRoots).toEqual([])
+    expect(parseConfig({ model: "a/b", readOnlyRoots: [] }).readOnlyRoots).toEqual([])
+    expect(() => parseConfig({ model: "a/b", readOnlyRoots: [1] })).toThrow(/readOnlyRoots/)
+    expect(() => parseConfig({ model: "a/b", readOnlyRoots: "nope" })).toThrow(/readOnlyRoots/)
+  })
+
   test("enables bounded diagnostics with a default or explicit path", () => {
     expect(parseConfig({ model: "a/b", debug: true }).diagnosticsPath).toEndWith("opencode/auto-permissions/decisions.jsonl")
     expect(parseConfig({ model: "a/b", debug: "/tmp/decisions.jsonl" }).diagnosticsPath).toBe("/tmp/decisions.jsonl")
     expect(() => parseConfig({ model: "a/b", debug: 1 })).toThrow(/debug/)
+  })
+
+  test("bounds diagnostics retention by age and size", () => {
+    expect(parseConfig({}).retainDays).toBe(30)
+    expect(parseConfig({}).maxBytes).toBe(100 * 1024 * 1024)
+    expect(parseConfig({ retainDays: 7, maxMb: 50 }).retainDays).toBe(7)
+    expect(parseConfig({ maxMb: 50 }).maxBytes).toBe(50 * 1024 * 1024)
+    expect(() => parseConfig({ retainDays: 0 })).toThrow(/retainDays/)
+    expect(() => parseConfig({ retainDays: 366 })).toThrow(/retainDays/)
+    expect(() => parseConfig({ maxMb: 0 })).toThrow(/maxMb/)
+    expect(() => parseConfig({ maxMb: 2049 })).toThrow(/maxMb/)
   })
 })

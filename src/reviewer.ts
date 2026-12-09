@@ -6,7 +6,7 @@ import {
   normalizeAskedEvent,
   normalizeRepliedEvent,
 } from "./context.ts"
-import { applyDeterministicPolicy } from "./policy.ts"
+import { applyDeterministicPolicy, hasSensitiveTarget, isReadOnlyAction, isSensitiveTarget } from "./policy.ts"
 import { buildReviewPrompt } from "./prompt.ts"
 import type {
   Decision,
@@ -32,10 +32,11 @@ export function installReviewer(context: RuntimeContext, overrides: ReviewerOver
   const inFlight = new Map<string, AbortController>()
   const sharedReviews = new Map<string, Promise<Decision>>()
   const sessionApprovals = new Set<string>()
+  const sessionResults = new Map<string, Decision>()
   const sharedReviewController = new AbortController()
   const configuredProtocols: PermissionProtocol[] = overrides.protocols ?? ["stable", "v2"]
   const protocols = new Set(configuredProtocols)
-  writeDiagnostic(config.diagnosticsPath, {
+  writeDiagnostic(config, {
     timestamp: new Date().toISOString(),
     event: "plugin_started",
   })
@@ -59,7 +60,7 @@ export function installReviewer(context: RuntimeContext, overrides: ReviewerOver
     const startedAt = performance.now()
     writeReceived(config, asked)
     inFlight.set(asked.id, controller)
-    void reviewAndReply(context, client, config, asked, controller.signal, overrides, startedAt, sharedReviews, sessionApprovals, sharedReviewController.signal)
+    void reviewAndReply(context, client, config, asked, controller.signal, overrides, startedAt, sharedReviews, sessionApprovals, sessionResults, sharedReviewController.signal)
       .catch(async (error) => {
         if (controller.signal.aborted) return
         await rejectAfterFailure(context, client, config, asked, startedAt, error, overrides)
@@ -79,7 +80,7 @@ export function installReviewer(context: RuntimeContext, overrides: ReviewerOver
     const startedAt = performance.now()
     writeReceived(config, asked)
     inFlight.set(asked.id, controller)
-    void reviewAndReply(context, client, config, asked, controller.signal, overrides, startedAt, sharedReviews, sessionApprovals, sharedReviewController.signal)
+    void reviewAndReply(context, client, config, asked, controller.signal, overrides, startedAt, sharedReviews, sessionApprovals, sessionResults, sharedReviewController.signal)
       .catch(async (error) => {
         if (controller.signal.aborted) return
         await rejectAfterFailure(context, client, config, asked, startedAt, error, overrides)
@@ -99,6 +100,7 @@ export function installReviewer(context: RuntimeContext, overrides: ReviewerOver
     inFlight.clear()
     sharedReviews.clear()
     sessionApprovals.clear()
+    sessionResults.clear()
   }
 }
 
@@ -112,21 +114,31 @@ async function reviewAndReply(
   startedAt: number,
   sharedReviews: Map<string, Promise<Decision>>,
   sessionApprovals: Set<string>,
+  sessionResults: Map<string, Decision>,
   sharedReviewSignal: AbortSignal,
 ): Promise<void> {
   const input = await collectReviewInput(context, request, config.userMessageCount)
   if (parentSignal.aborted) return
 
-  const policyDecision = applyDeterministicPolicy(input)
+  const policyDecision = applyDeterministicPolicy(input, {
+    sshKeyGuard: config.sshKeyGuard,
+    readOnlyRoots: config.readOnlyRoots,
+  })
   const approvalKey = reusableApprovalKey(config, request, input)
-  const cachedDecision = !policyDecision && approvalKey && sessionApprovals.has(approvalKey)
+  const resultKey = config.sessionResultCache && !hasSensitiveTarget(input)
+    ? concurrentReviewKey(request, input)
+    : undefined
+  const sessionApprovalDecision = approvalKey && sessionApprovals.has(approvalKey)
     ? {
         kind: "allow" as const,
         reasonCode: "session_approval_reused",
         reason: "Reuses an approved narrow pattern from this session.",
       }
     : undefined
-  const reviewKey = concurrentReviewKey(request, input)
+  const cachedDecision = !policyDecision
+    ? sessionApprovalDecision ?? (resultKey ? sessionResults.get(resultKey) : undefined)
+    : undefined
+  const reviewKey = resultKey ?? concurrentReviewKey(request, input)
   let shared = sharedReviews.get(reviewKey)
   if (!policyDecision && !cachedDecision && !shared) {
     shared = modelDecision(context, client, config, input, sharedReviewSignal)
@@ -141,10 +153,22 @@ async function reviewAndReply(
   if (approvalKey && (decision.kind === "allow" || decision.kind === "allow_session")) {
     sessionApprovals.add(approvalKey)
   }
+  if (resultKey && (decision.kind === "allow" || decision.kind === "allow_session")) {
+    sessionResults.set(resultKey, decision)
+  }
 
   overrides.onDecision?.(request, decision, config.shadow)
   if (config.shadow) {
-    writeDecision(config, request, startedAt, decision, decisionSource(policyDecision, cachedDecision))
+    writeDecision(
+      config,
+      request,
+      startedAt,
+      decision,
+      decisionSource(policyDecision, cachedDecision),
+      undefined,
+      undefined,
+      input.request.toolName,
+    )
     return
   }
 
@@ -169,6 +193,7 @@ async function reviewAndReply(
       decisionSource(policyDecision, cachedDecision),
       result,
       reply === "always" ? "session" : "once",
+      input.request.toolName,
     )
     return
   }
@@ -181,7 +206,16 @@ async function reviewAndReply(
     protocol: request.protocol,
   })
   context.showToast?.({ title: "Blocked", message: decision.reason, variant: "warning", duration: 4_000 })
-  writeDecision(config, request, startedAt, decision, decisionSource(policyDecision, cachedDecision), result)
+  writeDecision(
+    config,
+    request,
+    startedAt,
+    decision,
+    decisionSource(policyDecision, cachedDecision),
+    result,
+    undefined,
+    input.request.toolName,
+  )
   if (result === "replied") context.resumeAfterDenial?.(request.sessionID, decision.reason)
 }
 
@@ -221,7 +255,7 @@ function eligibleForSessionApproval(
   if (!config.sessionApprovals || request.always.length === 0) return false
   if (request.always.some((pattern) => isBroadPattern(pattern))) return false
   if ([...request.resources, ...request.always].some((value) => isSensitiveTarget(value))) return false
-  if (["read", "glob", "grep", "list", "lsp"].includes(request.action)) return true
+  if (isReadOnlyAction(request.action)) return true
   if (request.action !== "shell" && request.action !== "bash") return false
   const command = typeof input.request.toolInput === "object" && input.request.toolInput !== null
     ? Reflect.get(input.request.toolInput, "command")
@@ -261,10 +295,6 @@ function isBroadPattern(pattern: string): boolean {
     || /^(?:git|npm|pnpm|yarn|bun|cargo|go|sudo|rm)\s+[*?]+$/i.test(value)
 }
 
-function isSensitiveTarget(value: string): boolean {
-  return /(?:^|[\\/])(?:\.ssh|\.aws|\.gnupg|Keychains?|credentials?|tokens?)(?:[\\/]|$)|(?:^|[\\/])\.env(?:\.|$)/i.test(value)
-}
-
 function writeDecision(
   config: Config,
   request: PermissionRequest,
@@ -273,8 +303,9 @@ function writeDecision(
   source: "policy" | "model" | "session",
   replyResult?: "replied" | "not_found" | "manual",
   approvalScope?: "once" | "session",
+  toolName?: string,
 ): void {
-  writeDiagnostic(config.diagnosticsPath, {
+  writeDiagnostic(config, {
     timestamp: new Date().toISOString(),
     requestID: request.id,
     sessionID: request.sessionID,
@@ -288,6 +319,7 @@ function writeDecision(
     reasonCode: decision.reasonCode,
     reason: decision.reason,
     shadow: config.shadow,
+    ...(toolName ? { toolName } : {}),
     ...(replyResult ? { replyResult } : {}),
     ...(approvalScope ? { approvalScope } : {}),
   })
@@ -295,7 +327,7 @@ function writeDecision(
 
 function writeFailure(config: Config, request: PermissionRequest, startedAt: number, error: unknown): void {
   const described = describeError(error)
-  writeDiagnostic(config.diagnosticsPath, {
+  writeDiagnostic(config, {
     timestamp: new Date().toISOString(),
     requestID: request.id,
     sessionID: request.sessionID,
@@ -314,7 +346,7 @@ function writeFailure(config: Config, request: PermissionRequest, startedAt: num
 }
 
 function writeReceived(config: Config, request: PermissionRequest): void {
-  writeDiagnostic(config.diagnosticsPath, {
+  writeDiagnostic(config, {
     timestamp: new Date().toISOString(),
     event: "request_received",
     requestID: request.id,
@@ -322,13 +354,14 @@ function writeReceived(config: Config, request: PermissionRequest): void {
     protocol: request.protocol,
     action: request.action,
     resourceCount: request.resources.length,
+    resourcesSample: request.resources.slice(0, 3).map((resource) => resource.slice(0, 160)),
   })
 }
 
 function cancelReview(config: Config, inFlight: Map<string, AbortController>, requestID: string): void {
   const controller = inFlight.get(requestID)
   if (!controller || controller.signal.aborted) return
-  writeDiagnostic(config.diagnosticsPath, {
+  writeDiagnostic(config, {
     timestamp: new Date().toISOString(),
     event: "request_cancelled",
     requestID,
@@ -366,19 +399,19 @@ async function modelDecision(
       ...(model.variant ? { variant: model.variant } : {}),
       attempt: index + 1,
     }
-    writeDiagnostic(config.diagnosticsPath, {
+    writeDiagnostic(config, {
       ...diagnostic, timestamp: new Date().toISOString(), event: "model_attempt",
     })
     try {
       const decision = await singleModelDecision(client, config, input, parentSignal, model)
-      writeDiagnostic(config.diagnosticsPath, {
+      writeDiagnostic(config, {
         ...diagnostic, timestamp: new Date().toISOString(), event: "model_decision", decision: decision.kind,
       })
       return decision
     } catch (error) {
       // A cancelled review must not trigger a fallback review.
       if (parentSignal.aborted) throw error
-      writeDiagnostic(config.diagnosticsPath, {
+      writeDiagnostic(config, {
         ...diagnostic, timestamp: new Date().toISOString(), event: "model_failure",
         failureCategory: failureCategory(error), errorMessage: describeError(error).message,
       })

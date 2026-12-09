@@ -1,10 +1,19 @@
-import { mkdir, open, readFile, writeFile } from "node:fs/promises"
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import type { Decision, PermissionRequest } from "./types.ts"
 
-const MAX_RECORDS = 100
+const DAY_MS = 86_400_000
+const DEFAULT_RETAIN_DAYS = 30
+const DEFAULT_MAX_BYTES = 100 * 1024 * 1024
 const queues = new Map<string, Promise<void>>()
+const prunedOn = new Map<string, string>()
+
+export interface DiagnosticSettings {
+  diagnosticsPath?: string | undefined
+  retainDays?: number | undefined
+  maxBytes?: number | undefined
+}
 
 export interface DiagnosticRecord {
   timestamp: string
@@ -25,6 +34,8 @@ export interface DiagnosticRecord {
   protocol?: PermissionRequest["protocol"]
   action?: string
   resourceCount?: number
+  resourcesSample?: string[]
+  toolName?: string
   elapsedMs?: number
   source?: "policy" | "model" | "session"
   decision?: Decision["kind"]
@@ -53,14 +64,108 @@ export function defaultDiagnosticsPath(): string {
   return join(stateRoot, "opencode", "auto-permissions", "decisions.jsonl")
 }
 
-export function writeDiagnostic(path: string | undefined, record: DiagnosticRecord): void {
+export function writeDiagnostic(settings: DiagnosticSettings | undefined, record: DiagnosticRecord): void {
+  const path = settings?.diagnosticsPath
   if (!path) return
+  const retainDays = settings?.retainDays ?? DEFAULT_RETAIN_DAYS
+  const maxBytes = settings?.maxBytes ?? DEFAULT_MAX_BYTES
   const previous = queues.get(path) ?? Promise.resolve()
-  const next = previous.then(() => appendBounded(path, record)).catch(() => undefined)
+  const next = previous
+    .then(() => appendBounded(path, record, retainDays, maxBytes))
+    .catch(() => undefined)
   queues.set(path, next)
   void next.finally(() => {
     if (queues.get(path) === next) queues.delete(path)
   })
+}
+
+/**
+ * Drops records older than `retainDays` and, if the survivors still exceed
+ * `maxBytes`, keeps the newest records that fit. The rewrite is atomic
+ * (temp file + rename) so in-process writers (serialized through the queue)
+ * never observe a partial file. Multiple plugin processes share one file; a
+ * concurrent append landing inside the read/rename window may be lost, which
+ * is acceptable for best-effort diagnostics and only happens on the rare
+ * pruning write (once per day or when the size cap is crossed).
+ */
+export async function pruneDiagnostics(
+  path: string,
+  options: { retainDays?: number; maxBytes?: number } = {},
+): Promise<void> {
+  const retainDays = options.retainDays ?? DEFAULT_RETAIN_DAYS
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES
+  const existing = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return ""
+    throw error
+  })
+  const cutoff = Date.now() - retainDays * DAY_MS
+  const retained = existing.split("\n").filter(Boolean).filter((line) => {
+    let timestamp: unknown
+    try {
+      timestamp = (JSON.parse(line) as { timestamp?: unknown }).timestamp
+    } catch {
+      return false
+    }
+    if (typeof timestamp !== "string") return false
+    const at = Date.parse(timestamp)
+    return !Number.isNaN(at) && at >= cutoff
+  })
+  const bounded = boundByBytes(retained, maxBytes)
+  const next = bounded.length ? bounded.join("\n") + "\n" : ""
+  const tmp = `${path}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`
+  try {
+    await writeFile(tmp, next, { mode: 0o600 })
+    await rename(tmp, path)
+  } catch (error) {
+    await rm(tmp, { force: true }).catch(() => undefined)
+    throw error
+  }
+}
+
+function boundByBytes(lines: string[], maxBytes: number): string[] {
+  let total = 0
+  let start = lines.length
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const size = Buffer.byteLength(lines[index]!, "utf8") + 1
+    if (total + size > maxBytes && start < lines.length) break
+    total += size
+    start = index
+  }
+  return lines.slice(start)
+}
+
+async function appendBounded(
+  path: string,
+  record: DiagnosticRecord,
+  retainDays: number,
+  maxBytes: number,
+): Promise<void> {
+  await mkdir(dirname(path), { recursive: true })
+  const line = JSON.stringify(record) + "\n"
+  const today = new Date().toISOString().slice(0, 10)
+  const size = await stat(path).then(
+    (info) => info.size,
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined
+      throw error
+    },
+  )
+  if (size === undefined) {
+    // Nothing to prune on the first write; remember the day so later writes
+    // within the same day skip the prunedOn check.
+    prunedOn.set(path, today)
+  } else if (prunedOn.get(path) !== today || size >= maxBytes) {
+    // Retention is "whichever comes first": a new day triggers the age cutoff,
+    // and crossing the byte cap trims the oldest records immediately.
+    await pruneDiagnostics(path, { retainDays, maxBytes })
+    prunedOn.set(path, today)
+  }
+  const handle = await open(path, "a", 0o600)
+  try {
+    await handle.appendFile(line, "utf8")
+  } finally {
+    await handle.close()
+  }
 }
 
 export function failureCategory(error: unknown): NonNullable<DiagnosticRecord["failureCategory"]> {
@@ -124,28 +229,4 @@ function firstScalar(records: Record<string, unknown>[], keys: string[]): string
 
 function bounded(value: string): string {
   return value.slice(0, 500)
-}
-
-async function appendBounded(path: string, record: DiagnosticRecord): Promise<void> {
-  await mkdir(dirname(path), { recursive: true })
-  // Multiple plugin processes share one diagnostics file. Atomic appends keep
-  // concurrent writers from clobbering each other; the bounded rewrite runs
-  // only occasionally when the file grows well past its cap.
-  const line = JSON.stringify(record) + "\n"
-  const existing = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return ""
-    throw error
-  })
-  if (existing.split("\n").filter(Boolean).length >= MAX_RECORDS * 2) {
-    const records = existing.split("\n").filter(Boolean)
-    records.push(JSON.stringify(record))
-    await writeFile(path, records.slice(-MAX_RECORDS).join("\n") + "\n", { mode: 0o600 })
-    return
-  }
-  const handle = await open(path, "a")
-  try {
-    await handle.appendFile(line, "utf8")
-  } finally {
-    await handle.close()
-  }
 }

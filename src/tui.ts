@@ -2,7 +2,7 @@ import { Plugin } from "@opencode-ai/plugin/tui"
 import type { Context } from "@opencode-ai/plugin/tui/plugin"
 import { AUTO_PERMISSIONS_MESSAGE_PREFIX } from "./context.ts"
 import { parseConfig } from "./config.ts"
-import { describeError, writeDiagnostic } from "./diagnostics.ts"
+import { describeError, type DiagnosticSettings, writeDiagnostic } from "./diagnostics.ts"
 import { installReviewer } from "./reviewer.ts"
 import { protocolForVersion } from "./stable.ts"
 import type { RuntimeContext } from "./types.ts"
@@ -79,7 +79,7 @@ function recordEnvironment(
 ): void {
   const config = parseConfig(options)
   if (!config.diagnosticsPath) return
-  writeDiagnostic(config.diagnosticsPath, {
+  writeDiagnostic(config, {
     timestamp: new Date().toISOString(),
     event: "plugin_environment",
     version: PLUGIN_VERSION,
@@ -123,7 +123,7 @@ async function resumeV2Session(context: Context, sessionID: string, reason: stri
   const flatPrompt = client?.session?.prompt
   const legacyPrompt = client?.v2?.session?.prompt
   if (typeof flatPrompt !== "function" && typeof legacyPrompt !== "function") {
-    writeDiagnostic(config.diagnosticsPath, {
+    writeDiagnostic(config, {
       timestamp: new Date().toISOString(),
       sessionID,
       event: "resume_failed",
@@ -138,7 +138,7 @@ async function resumeV2Session(context: Context, sessionID: string, reason: stri
         text,
         ...(running ? { delivery: "steer" } : { resume: true }),
       })
-      writeResume(config.diagnosticsPath, sessionID, "resumed", running ? "steer" : "resume")
+      writeResume(config, sessionID, "resumed", running ? "steer" : "resume")
       return
     }
     await legacyPrompt!.call(client!.v2!.session, {
@@ -147,7 +147,7 @@ async function resumeV2Session(context: Context, sessionID: string, reason: stri
       delivery: running ? "steer" : "queue",
       resume: true,
     })
-    writeResume(config.diagnosticsPath, sessionID, "resumed", running ? "steer" : "queue")
+    writeResume(config, sessionID, "resumed", running ? "steer" : "queue")
   } catch (error) {
     try {
       if (typeof flatPrompt === "function") {
@@ -160,9 +160,9 @@ async function resumeV2Session(context: Context, sessionID: string, reason: stri
           resume: true,
         })
       }
-      writeResume(config.diagnosticsPath, sessionID, "resumed", "resume_fallback")
+      writeResume(config, sessionID, "resumed", "resume_fallback")
     } catch (fallbackError) {
-      writeDiagnostic(config.diagnosticsPath, {
+      writeDiagnostic(config, {
         timestamp: new Date().toISOString(),
         sessionID,
         event: "resume_failed",
@@ -173,12 +173,12 @@ async function resumeV2Session(context: Context, sessionID: string, reason: stri
 }
 
 function writeResume(
-  path: string | undefined,
+  config: DiagnosticSettings,
   sessionID: string,
   event: "resumed",
   delivery: "steer" | "resume" | "resume_fallback" | "queue",
 ): void {
-  writeDiagnostic(path, { timestamp: new Date().toISOString(), sessionID, event, delivery })
+  writeDiagnostic(config, { timestamp: new Date().toISOString(), sessionID, event, delivery })
 }
 
 function isRunning(context: Context, sessionID: string): boolean {

@@ -2,7 +2,7 @@
 
 [![release](https://img.shields.io/github/v/release/hueyexe/opencode-auto-permissions.svg)](https://github.com/hueyexe/opencode-auto-permissions/releases)
 [![npm](https://img.shields.io/npm/v/opencode-auto-permissions.svg)](https://www.npmjs.com/package/opencode-auto-permissions)
-[![tests](https://img.shields.io/badge/tests-108%20passing-brightgreen.svg)](./test)
+[![tests](https://img.shields.io/badge/tests-185%20passing-brightgreen.svg)](./test)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-blue.svg)](./tsconfig.json)
 [![OpenCode](https://img.shields.io/badge/OpenCode-stable%20%2B%20V2-blue.svg)](./docs/COMPATIBILITY_SPIKE.md)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
@@ -79,6 +79,9 @@ For each supported permission request, Auto Permissions combines deterministic s
 
 - OpenCode handles `allow` and `deny` rules before the plugin; Auto Permissions reviews requests configured as `ask`.
 - Explicit user prohibitions and clearly catastrophic root/home deletion are rejected without model review.
+- Read-only inspection actions (`read`, `glob`, `grep`, `list`, `lsp`) over non-sensitive targets are approved without model review; sensitive targets still go to the reviewer.
+- External-directory requests raised by read-only tools are approved without model review when every target value stays inside the configured `readOnlyRoots` (defaults: `/tmp`, `~/.cache`, `~/go/pkg/mod`, `~/.bun/install/cache`, and the plugins' own state/log directories) and no target is sensitive or SSH key material. Writes, command execution, and anything outside the roots still go to the reviewer.
+- Commands that reference SSH private key material (`.ssh` key files, or the `.ssh` directory through copy/pack/exfiltration commands) are rejected without model review; legitimate key management commands (`ssh`, `ssh-add`, `ssh-keygen`, `ssh-copy-id`, `chmod`, ...) and key-option usage (`scp -i`, `rsync -e "ssh -i ..."`, `git -c core.sshCommand=`) still go to the reviewer. The same rejection covers read-tool access to private key files reached through external-directory requests.
 - Contextual risks such as `sudo`, scoped deletion, force push, deployment, credential access, and external-directory access are judged against the user's request and target scope.
 - External-directory boundaries are not treated as sensitive by default: ordinary project, tool, cache, log, state, temporary, and worktree paths are approved unless the target or operation presents a concrete hazard.
 - Broad boundary globs such as `/tmp/*` are not treated as the requested scope when the tool input identifies a precise target; the reviewer evaluates the actual operation and latest user request.
@@ -127,11 +130,16 @@ The plugin tuple accepts these options:
 | `model` | Requesting session model | Optional dedicated reviewer model in `provider/model` form. |
 | `variant` | Selected model's default | Optional reviewer-only model variant. Use `"low"` when supported for faster decisions. |
 | `sessionApprovals` | `true` | Reuse guarded, pattern-specific approvals immediately for the current session. Set `false` for one-time approvals only. |
+| `sessionResultCache` | `true` | Reuse an approved model decision for an identical repeated request within the same session instead of re-querying the model. Denials are never cached. Set `false` to re-review every request. |
+| `sshKeyGuard` | `true` | Reject commands and file reads that reference SSH private key material without model review. Set `false` to route these requests to the reviewer instead. |
+| `readOnlyRoots` | `/tmp`, `~/.cache`, `~/go/pkg/mod`, `~/.bun/install/cache`, and the plugins' own state/log directories | Roots for the read-only external-directory fast path. `~` expands to the user's home directory. A request is approved without model review only when a read-only tool targets values that all stay inside one of these roots and no value is sensitive or SSH key material. The check is string-based: a symlink created inside a root that points outside it is not resolved (creating such a symlink still requires a reviewed command). Set `false` (or an empty array) to route every external-directory request to the reviewer. |
 | `timeoutMs` | `30000` | Per-model timeout from 100 to 30,000 milliseconds. A fallback gets its own budget, so two model attempts can take up to 60 seconds at the default (plus context/reply overhead). |
 | `userMessageCount` | `8` | Recent user messages included in review context, from 1 to 20. |
 | `shadow` | `false` | Evaluate and record decisions without replying to permission requests. |
 | `runtime` | `"auto"` | Diagnostics override: `"auto"`, `"stable"`, or `"v2"`. Leave this on `"auto"` in normal use. |
-| `debug` | `false` | Write the latest 100 privacy-minimized outcomes to a JSONL file. Use `true` for the default path or provide a file path. |
+| `debug` | `false` | Write privacy-minimized outcomes to a JSONL file. Use `true` for the default path or provide a file path. |
+| `retainDays` | `30` | Keep diagnostics for this many days (1–365). Older records are pruned on the next write after the window passes. |
+| `maxMb` | `100` | Keep at most this many megabytes of diagnostics (1–2048). When reached, the oldest records are trimmed first. |
 
 Start with `shadow: true` if you want to observe behavior before enabling automatic replies. Because options are an advanced manual configuration, edit both generated entries so the server and TUI receive identical settings.
 
@@ -146,7 +154,7 @@ No configuration tuple is required. To override the automatic session-model sele
 
 Keep the entries in `~/.config/opencode/opencode.json` and, on older V2 betas that use it, `~/.config/opencode/cli.json` synchronized. A fast, reliable model that follows JSON instructions works best; deep reasoning adds unnecessary latency for permission review. Restart OpenCode after changing either file.
 
-With `debug: true`, diagnostics are written to `$XDG_STATE_HOME/opencode/auto-permissions/decisions.jsonl` (normally `~/.local/state/opencode/auto-permissions/decisions.jsonl`). Records include action type, timing, verdict, reason, reply result, and failure category. Commands, paths, tool inputs, and conversation text are not logged.
+With `debug: true`, diagnostics are written to `$XDG_STATE_HOME/opencode/auto-permissions/decisions.jsonl` (normally `~/.local/state/opencode/auto-permissions/decisions.jsonl`). Records include action type, timing, verdict, reason, reply result, and failure category. Commands, paths, tool inputs, and conversation text are not logged. Records are retained for `retainDays` days (default 30) or up to `maxMb` megabytes (default 100), whichever limit is reached first; the oldest records are pruned automatically. `scripts/audit-decisions.sh` summarizes the retained decisions for periodic review.
 
 Access to this bounded diagnostics file is deterministically allowed by the plugin so troubleshooting cannot be blocked by speculative sensitivity concerns. This exception applies only to Auto Permissions' own `decisions.jsonl` path.
 
@@ -155,6 +163,23 @@ Reviewer sessions are standalone rather than children of the active coding sessi
 Concurrent identical requests share one model review. Once a narrow, non-sensitive session pattern is approved, later matching requests in the same root session are approved without another model call. Destructive operations, pushes, publishing, deployments, credential access, and broad wildcard patterns remain one-time decisions.
 
 The plugin does not force a universal reasoning level because variant names differ by provider. Omitting `variant` uses the selected model's variant. Avoid high or maximum reasoning for permission review unless your policy requires unusually complex analysis.
+
+### Auditing Decisions
+
+With `debug` enabled, `scripts/audit-decisions.sh` gives a read-only view of the retained decision records for periodic review. It needs `jq` and never writes to the log.
+
+```bash
+./scripts/audit-decisions.sh --summary        # aggregate counts (start here)
+./scripts/audit-decisions.sh --days 7         # last 7 days, verdict table
+./scripts/audit-decisions.sh --raw --event model_failure
+./scripts/audit-decisions.sh --all --path <file>
+```
+
+- `--summary` prints an aggregate JSON for the window: `total`, `byEvent`, `decisions`, `sources`, `reasonCodes`, `actions`, `failures`, `failureCategories`.
+- Default/table mode prints one row per record: `timestamp decision source action reasonCode shadow approvalScope replyResult`.
+- `--raw` emits filtered raw JSONL; `--event <name>` filters (default `decision`; `--all` disables the filter); `--days N` sets the window; `--path <file>` overrides the log location.
+
+Records are privacy-minimized: they contain action type, verdict, source, reason, timing, and failure category, but never commands, paths, tool inputs, or conversation text. The summary is safe to hand to an AI for trend and anomaly analysis. A ready-made helper skill, `auto-permissions-audit`, ships in the repository at `.opencode/skills/auto-permissions-audit/`; it is a project-level skill (auto-loaded only while working inside this repository) and is **not** registered globally.
 
 ## Compatibility
 

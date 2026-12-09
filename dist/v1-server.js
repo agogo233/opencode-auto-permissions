@@ -8308,20 +8308,26 @@ Decision rules:
 Submit the final decision through the requested output format. When structured output is unavailable, return only the equivalent JSON object without Markdown fences.`;
 
 // src/diagnostics.ts
-import { mkdir, open, readFile, writeFile } from "fs/promises";
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from "fs/promises";
 import { homedir } from "os";
 import { dirname, join } from "path";
-var MAX_RECORDS = 100;
+var DAY_MS = 86400000;
+var DEFAULT_RETAIN_DAYS = 30;
+var DEFAULT_MAX_BYTES = 100 * 1024 * 1024;
 var queues = new Map;
+var prunedOn = new Map;
 function defaultDiagnosticsPath() {
   const stateRoot = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
   return join(stateRoot, "opencode", "auto-permissions", "decisions.jsonl");
 }
-function writeDiagnostic(path, record) {
+function writeDiagnostic(settings, record) {
+  const path = settings?.diagnosticsPath;
   if (!path)
     return;
+  const retainDays = settings?.retainDays ?? DEFAULT_RETAIN_DAYS;
+  const maxBytes = settings?.maxBytes ?? DEFAULT_MAX_BYTES;
   const previous = queues.get(path) ?? Promise.resolve();
-  const next = previous.then(() => appendBounded(path, record)).catch(() => {
+  const next = previous.then(() => appendBounded(path, record, retainDays, maxBytes)).catch(() => {
     return;
   });
   queues.set(path, next);
@@ -8329,6 +8335,78 @@ function writeDiagnostic(path, record) {
     if (queues.get(path) === next)
       queues.delete(path);
   });
+}
+async function pruneDiagnostics(path, options = {}) {
+  const retainDays = options.retainDays ?? DEFAULT_RETAIN_DAYS;
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+  const existing = await readFile(path, "utf8").catch((error) => {
+    if (error.code === "ENOENT")
+      return "";
+    throw error;
+  });
+  const cutoff = Date.now() - retainDays * DAY_MS;
+  const retained = existing.split(`
+`).filter(Boolean).filter((line) => {
+    let timestamp;
+    try {
+      timestamp = JSON.parse(line).timestamp;
+    } catch {
+      return false;
+    }
+    if (typeof timestamp !== "string")
+      return false;
+    const at = Date.parse(timestamp);
+    return !Number.isNaN(at) && at >= cutoff;
+  });
+  const bounded = boundByBytes(retained, maxBytes);
+  const next = bounded.length ? bounded.join(`
+`) + `
+` : "";
+  const tmp = `${path}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
+  try {
+    await writeFile(tmp, next, { mode: 384 });
+    await rename(tmp, path);
+  } catch (error) {
+    await rm(tmp, { force: true }).catch(() => {
+      return;
+    });
+    throw error;
+  }
+}
+function boundByBytes(lines, maxBytes) {
+  let total = 0;
+  let start = lines.length;
+  for (let index = lines.length - 1;index >= 0; index--) {
+    const size = Buffer.byteLength(lines[index], "utf8") + 1;
+    if (total + size > maxBytes && start < lines.length)
+      break;
+    total += size;
+    start = index;
+  }
+  return lines.slice(start);
+}
+async function appendBounded(path, record, retainDays, maxBytes) {
+  await mkdir(dirname(path), { recursive: true });
+  const line = JSON.stringify(record) + `
+`;
+  const today = new Date().toISOString().slice(0, 10);
+  const size = await stat(path).then((info) => info.size, (error) => {
+    if (error.code === "ENOENT")
+      return;
+    throw error;
+  });
+  if (size === undefined) {
+    prunedOn.set(path, today);
+  } else if (prunedOn.get(path) !== today || size >= maxBytes) {
+    await pruneDiagnostics(path, { retainDays, maxBytes });
+    prunedOn.set(path, today);
+  }
+  const handle = await open(path, "a", 384);
+  try {
+    await handle.appendFile(line, "utf8");
+  } finally {
+    await handle.close();
+  }
 }
 function failureCategory(error) {
   const message = describeError(error).message;
@@ -8385,36 +8463,23 @@ function firstScalar(records, keys) {
 function bounded(value) {
   return value.slice(0, 500);
 }
-async function appendBounded(path, record) {
-  await mkdir(dirname(path), { recursive: true });
-  const line = JSON.stringify(record) + `
-`;
-  const existing = await readFile(path, "utf8").catch((error) => {
-    if (error.code === "ENOENT")
-      return "";
-    throw error;
-  });
-  if (existing.split(`
-`).filter(Boolean).length >= MAX_RECORDS * 2) {
-    const records = existing.split(`
-`).filter(Boolean);
-    records.push(JSON.stringify(record));
-    await writeFile(path, records.slice(-MAX_RECORDS).join(`
-`) + `
-`, { mode: 384 });
-    return;
-  }
-  const handle = await open(path, "a");
-  try {
-    await handle.appendFile(line, "utf8");
-  } finally {
-    await handle.close();
-  }
-}
 
 // src/config.ts
+import { homedir as homedir2 } from "os";
+import { join as join2 } from "path";
 var DEFAULT_TIMEOUT_MS = 30000;
 var DEFAULT_USER_MESSAGE_COUNT = 8;
+var DEFAULT_RETAIN_DAYS2 = 30;
+var DEFAULT_MAX_MB = 100;
+var DEFAULT_READONLY_ROOTS = [
+  "/tmp",
+  "~/.cache",
+  "~/go/pkg/mod",
+  "~/.bun/install/cache",
+  "~/.local/share/opencode-task-monitor",
+  "~/.local/share/opencode-working-memory",
+  "~/.local/state/opencode/auto-permissions"
+];
 function parseConfig(options) {
   const modelValue = options.model;
   const variant = parseVariant(options.variant);
@@ -8427,8 +8492,13 @@ function parseConfig(options) {
     userMessageCount: boundedInteger(options.userMessageCount, DEFAULT_USER_MESSAGE_COUNT, 1, 20, "userMessageCount"),
     shadow: options.shadow === true,
     sessionApprovals: options.sessionApprovals !== false,
+    sessionResultCache: options.sessionResultCache !== false,
+    sshKeyGuard: options.sshKeyGuard !== false,
+    readOnlyRoots: parseReadOnlyRoots(options.readOnlyRoots),
     runtime: parseRuntime(options.runtime),
-    diagnosticsPath: parseDiagnosticsPath(options.debug)
+    diagnosticsPath: parseDiagnosticsPath(options.debug),
+    retainDays: boundedInteger(options.retainDays, DEFAULT_RETAIN_DAYS2, 1, 365, "retainDays"),
+    maxBytes: boundedInteger(options.maxMb, DEFAULT_MAX_MB, 1, 2048, "maxMb") * 1024 * 1024
   };
 }
 function parseModel(value, variant) {
@@ -8470,6 +8540,19 @@ function parseRuntime(value) {
     return value;
   throw new Error('Auto Permissions runtime must be "auto", "stable", or "v2"');
 }
+function parseReadOnlyRoots(value) {
+  if (value === false)
+    return [];
+  if (value === undefined)
+    return DEFAULT_READONLY_ROOTS.map(expandHome);
+  if (Array.isArray(value) && value.every((item) => typeof item === "string" && item.trim())) {
+    return value.map((item) => expandHome(item.trim()));
+  }
+  throw new Error("Auto Permissions readOnlyRoots must be an array of paths or false");
+}
+function expandHome(value) {
+  return value === "~" || value.startsWith("~/") ? join2(homedir2(), value.slice(1)) : value;
+}
 function boundedInteger(value, fallback, minimum, maximum, name) {
   if (value === undefined)
     return fallback;
@@ -8482,12 +8565,12 @@ function boundedInteger(value, fallback, minimum, maximum, name) {
 // src/opencode-client.ts
 import { mkdir as mkdir2 } from "fs/promises";
 import { tmpdir } from "os";
-import { join as join2 } from "path";
+import { join as join3 } from "path";
 var REVIEWER_PERMISSIONS = [
   { permission: "*", pattern: "*", action: "deny" },
   { permission: "StructuredOutput", pattern: "*", action: "allow" }
 ];
-var REVIEWER_DIRECTORY = join2(tmpdir(), "opencode-auto-permissions", "reviewer");
+var REVIEWER_DIRECTORY = join3(tmpdir(), "opencode-auto-permissions", "reviewer");
 var REVIEWER_SESSION_TITLE = "Auto Permissions review";
 
 class OpenCodeClientAdapter {
@@ -8813,7 +8896,7 @@ async function collectReviewInput(context, request, userMessageCount) {
       action: request.action,
       resources: [...request.resources],
       sessionPatterns: [...request.always],
-      ...request.source?.type === "tool" ? { toolInput: findToolInput(context, request.sessionID, request.source.messageID, request.source.callID) } : {}
+      ...request.source?.type === "tool" ? toolCallFields(context, request.sessionID, request.source.messageID, request.source.callID) : {}
     },
     context: {
       rootSessionID,
@@ -8853,21 +8936,21 @@ async function isRequestPending(context, request) {
   await context.data.session.permission.sync(request.sessionID);
   return context.data.session.permission.list(request.sessionID)?.some((item) => item.id === request.id) ?? false;
 }
-function findToolInput(context, sessionID, messageID, callID) {
+function toolCallFields(context, sessionID, messageID, callID) {
+  const fields = {};
   const message = context.data.session.message.get(sessionID, messageID);
   if (!isRecord2(message))
-    return;
-  if (message.type === "assistant" && Array.isArray(message.content)) {
-    const tool = message.content.find((item) => isRecord2(item) && item.type === "tool" && (item.id === callID || item.callID === callID));
-    if (isRecord2(tool) && isRecord2(tool.state))
-      return tool.state.input;
-  }
-  if (isRecord2(message.info) && message.info.role === "assistant" && Array.isArray(message.parts)) {
-    const tool = message.parts.find((part) => isRecord2(part) && part.type === "tool" && (part.callID === callID || part.id === callID));
-    if (isRecord2(tool) && isRecord2(tool.state))
-      return tool.state.input;
-  }
-  return;
+    return fields;
+  const isPart = (item) => isRecord2(item) && item.type === "tool" && (item.id === callID || item.callID === callID);
+  const tool = message.type === "assistant" && Array.isArray(message.content) && message.content.find(isPart) || isRecord2(message.info) && message.info.role === "assistant" && Array.isArray(message.parts) && message.parts.find(isPart);
+  if (!isRecord2(tool))
+    return fields;
+  const name = typeof tool.name === "string" ? tool.name : typeof tool.tool === "string" ? tool.tool : undefined;
+  if (name)
+    fields.toolName = name;
+  if (isRecord2(tool.state))
+    fields.toolInput = tool.state.input;
+  return fields;
 }
 function directory(context) {
   return context.location?.directory ?? context.data.location?.default().directory;
@@ -8908,8 +8991,9 @@ function isPluginContinuation(text) {
 }
 
 // src/policy.ts
+import { homedir as homedir3 } from "os";
 var SHELL_COMPOSITION = /[;&|<>`\n]|\$\(|<\(|>\(/;
-function applyDeterministicPolicy(input) {
+function applyDeterministicPolicy(input, options = {}) {
   const { action, resources } = input.request;
   if (explicitlyProhibited(input)) {
     return deny("explicit_user_prohibition", "The user explicitly prohibited this action.");
@@ -8921,6 +9005,24 @@ function applyDeterministicPolicy(input) {
       reason: "Accesses Auto Permissions' own bounded diagnostics state."
     };
   }
+  const externalReadOnly = action === "external_directory" && isReadOnlyTool(input.request.toolName);
+  if (options.sshKeyGuard !== false && (isReadOnlyAction(action) || externalReadOnly) && hasSshKeyTarget(input)) {
+    return deny("ssh_private_key_access", SSH_KEY_GUARD_REASON);
+  }
+  if (externalReadOnly && isConfinedToReadOnlyRoots(input, options.readOnlyRoots ?? [])) {
+    return {
+      kind: "allow",
+      reasonCode: "external_directory_read_only",
+      reason: "Read-only tool access confined to configured benign roots."
+    };
+  }
+  if (isReadOnlyAction(action) && !hasSensitiveTarget(input)) {
+    return {
+      kind: "allow",
+      reasonCode: "read_only_action",
+      reason: "Read-only inspection of non-sensitive files."
+    };
+  }
   if (action !== "shell" && action !== "bash")
     return null;
   const command = commandText(input);
@@ -8928,6 +9030,11 @@ function applyDeterministicPolicy(input) {
     return null;
   if (isRootOrHomeRecursiveDelete(command)) {
     return deny("catastrophic_delete", "Recursively deleting the filesystem root or home directory would cause catastrophic data loss; target only the specific generated directory instead.");
+  }
+  if (options.sshKeyGuard !== false) {
+    const sshGuardDecision = sshKeyGuardDecision(command);
+    if (sshGuardDecision)
+      return sshGuardDecision;
   }
   if (!SHELL_COMPOSITION.test(command) && isRoutineLocalCommand(command)) {
     return {
@@ -8938,7 +9045,7 @@ function applyDeterministicPolicy(input) {
   }
   return null;
 }
-function isOwnDiagnosticsAccess(input) {
+function targetValues(input) {
   const values = [...input.request.resources];
   const toolInput = input.request.toolInput;
   if (typeof toolInput === "object" && toolInput !== null) {
@@ -8948,7 +9055,134 @@ function isOwnDiagnosticsAccess(input) {
         values.push(value);
     }
   }
-  return values.some((value) => /(?:^|[\\/])opencode[\\/]auto-permissions(?:[\\/](?:decisions\.jsonl|[?*]))?$/i.test(value));
+  return values;
+}
+function isOwnDiagnosticsAccess(input) {
+  return targetValues(input).some((value) => /(?:^|[\\/])opencode[\\/]auto-permissions(?:[\\/](?:decisions\.jsonl|[?*]))?$/i.test(value));
+}
+function isSensitiveTarget(value) {
+  return /(?:^|[\\/])(?:\.ssh|\.aws|\.gnupg|Keychains?|credentials?|tokens?)(?:[\\/]|$)|(?:^|[\\/])\.env(?:\.|$)/i.test(value);
+}
+function isReadOnlyAction(action) {
+  return ["read", "glob", "grep", "list", "lsp"].includes(action);
+}
+function hasSensitiveTarget(input) {
+  return targetValues(input).some((value) => isSensitiveTarget(value));
+}
+var READ_ONLY_TOOLS = new Set(["read", "glob", "grep", "list", "lsp"]);
+function isReadOnlyTool(toolName) {
+  return READ_ONLY_TOOLS.has(toolName ?? "");
+}
+function isConfinedToReadOnlyRoots(input, roots) {
+  if (roots.length === 0)
+    return false;
+  if (hasSensitiveTarget(input))
+    return false;
+  const values = targetValues(input);
+  return values.length > 0 && values.every((value) => isUnderReadOnlyRoots(value, roots));
+}
+function isUnderReadOnlyRoots(value, roots) {
+  const normalized = normalizeForRootCheck(value);
+  if (normalized === null)
+    return false;
+  return roots.some((root) => {
+    const normRoot = normalizeForRootCheck(root);
+    return normRoot !== null && normRoot !== "" && (normalized === normRoot || normalized.startsWith(normRoot + "/"));
+  });
+}
+function normalizeForRootCheck(value) {
+  let path = value.trim();
+  if (path === "~" || path.startsWith("~/"))
+    path = homedir3() + path.slice(1);
+  if (path.split("/").includes(".."))
+    return null;
+  const withoutGlob = path.replace(/[?*].*$/, "");
+  const segments = [];
+  for (const segment of withoutGlob.split("/")) {
+    if (!segment || segment === ".")
+      continue;
+    if (segment === "..")
+      return null;
+    segments.push(segment);
+  }
+  return "/" + segments.join("/");
+}
+var SSH_KEY_GUARD_REASON = "SSH private key material or its storage directory is referenced; keys must never be read, copied, or exfiltrated by the agent. Ask the user to perform SSH key operations manually.";
+var SSH_WHITELIST = new Set([
+  "ssh",
+  "ssh-add",
+  "ssh-keygen",
+  "ssh-keyscan",
+  "ssh-copy-id",
+  "chmod",
+  "chown",
+  "ls",
+  "stat",
+  "test"
+]);
+var KEY_OPTION_COMMANDS = new Set(["ssh", "scp", "sftp", "rsync", "ssh-copy-id", "git"]);
+var PACK_COMMANDS = new Set(["cp", "tar", "gzip", "zip", "unzip", "rsync", "scp", "dd", "mv", "rm", "ln"]);
+var SSH_PATH_REF = /(?:~|\$HOME|\$\{HOME\})?[\\/]\.ssh\b|(?:^|[\s"'`=(])\.ssh[\\/]/i;
+var SSH_KEY_FILE = /[\\/]id_(?:rsa|dsa|ecdsa|ed25519)(?!\.pub)\b/i;
+var SSH_STANDALONE = /(?:^|[\s"'`=(])\.ssh(?:$|[\s"'`);|&])/i;
+var READ_KEY_TARGET = /[\\/]\.ssh[\\/][^/\\]*\.(?:key|pem|ppk)\b|[\\/]id_(?:rsa|dsa|ecdsa|ed25519)(?!\.pub)\b/i;
+var GIT_SSH_ASSIGN = /(?:^|\s)GIT_SSH_COMMAND=(?:"([^"]*)"|'([^']*)'|([^"'\s]+))/gi;
+var KEY_PATH_FLAGS = /(?:^|\s)(?:(?:-i|-F)\s*(?:"([^"]*)"|'([^']*)'|([^"'\s]+))|(?:-o\s+)?IdentityFile=[^"'\s]+)/gi;
+var SSH_PROGRAM_FLAGS = /(?:^|\s)(?:(?:-e|-S)\s*(?:"([^"]*)"|'([^']*)'|([^"'\s]+))|(?:-c\s*core\.sshCommand=|--rsh=)(?:"([^"]*)"|'([^']*)'|([^"'\s]+)))/gi;
+function sshKeyGuardDecision(command) {
+  for (const rawSegment of command.split(/[;&\n|]/g)) {
+    const segment = rawSegment.trim();
+    if (!segment || !segmentSshKeyGuard(segment))
+      continue;
+    return deny("ssh_private_key_access", SSH_KEY_GUARD_REASON);
+  }
+  return null;
+}
+function segmentSshKeyGuard(segment) {
+  const leading = leadingCommand(segment);
+  if (SSH_WHITELIST.has(leading))
+    return false;
+  let text = segment.replace(GIT_SSH_ASSIGN, (match, a, b, c) => isSshProgram(a ?? b ?? c) ? " " : match);
+  if (KEY_OPTION_COMMANDS.has(leading)) {
+    text = text.replace(KEY_PATH_FLAGS, (match, a, b, c) => {
+      const value = a ?? b ?? c;
+      if (value !== undefined && SSH_KEY_FILE.test(value))
+        return match;
+      return " ";
+    });
+    text = text.replace(SSH_PROGRAM_FLAGS, (match, a, b, c, d, e, f) => isSshProgram(a ?? b ?? c ?? d ?? e ?? f) ? " " : match);
+  }
+  return SSH_KEY_FILE.test(text) || SSH_PATH_REF.test(text) || SSH_STANDALONE.test(text) && PACK_COMMANDS.has(leading);
+}
+function isSshProgram(value) {
+  const word = (value ?? "").replace(/^["']|["']$/g, "").trim().split(/\s+/)[0] ?? "";
+  return /^ssh\d*$/.test(word);
+}
+function hasSshKeyTarget(input) {
+  return targetValues(input).some((value) => READ_KEY_TARGET.test(value));
+}
+function leadingCommand(command) {
+  const tokens = command.trim().split(/\s+/);
+  let index = 0;
+  while (index < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=\S*$/.test(tokens[index]))
+    index++;
+  const first = tokens[index];
+  if (first === "sudo" || first === "env") {
+    index++;
+    while (index < tokens.length) {
+      const token = tokens[index];
+      if (/^[A-Za-z_][A-Za-z0-9_]*=\S*$/.test(token)) {
+        index++;
+        continue;
+      }
+      if (!token.startsWith("-"))
+        break;
+      index++;
+      if (/^-(?:u|g|C|n|H)$/.test(token) && index < tokens.length)
+        index++;
+    }
+  }
+  return tokens[index] ?? "";
 }
 function explicitlyProhibited(input) {
   const message = input.context.userMessages.at(-1);
@@ -9031,10 +9265,11 @@ function installReviewer(context, overrides = {}) {
   const inFlight = new Map;
   const sharedReviews = new Map;
   const sessionApprovals = new Set;
+  const sessionResults = new Map;
   const sharedReviewController = new AbortController;
   const configuredProtocols = overrides.protocols ?? ["stable", "v2"];
   const protocols = new Set(configuredProtocols);
-  writeDiagnostic(config.diagnosticsPath, {
+  writeDiagnostic(config, {
     timestamp: new Date().toISOString(),
     event: "plugin_started"
   });
@@ -9059,7 +9294,7 @@ function installReviewer(context, overrides = {}) {
     const startedAt = performance.now();
     writeReceived(config, asked);
     inFlight.set(asked.id, controller);
-    reviewAndReply(context, client, config, asked, controller.signal, overrides, startedAt, sharedReviews, sessionApprovals, sharedReviewController.signal).catch(async (error) => {
+    reviewAndReply(context, client, config, asked, controller.signal, overrides, startedAt, sharedReviews, sessionApprovals, sessionResults, sharedReviewController.signal).catch(async (error) => {
       if (controller.signal.aborted)
         return;
       await rejectAfterFailure(context, client, config, asked, startedAt, error, overrides);
@@ -9077,7 +9312,7 @@ function installReviewer(context, overrides = {}) {
     const startedAt = performance.now();
     writeReceived(config, asked);
     inFlight.set(asked.id, controller);
-    reviewAndReply(context, client, config, asked, controller.signal, overrides, startedAt, sharedReviews, sessionApprovals, sharedReviewController.signal).catch(async (error) => {
+    reviewAndReply(context, client, config, asked, controller.signal, overrides, startedAt, sharedReviews, sessionApprovals, sessionResults, sharedReviewController.signal).catch(async (error) => {
       if (controller.signal.aborted)
         return;
       await rejectAfterFailure(context, client, config, asked, startedAt, error, overrides);
@@ -9097,20 +9332,26 @@ function installReviewer(context, overrides = {}) {
     inFlight.clear();
     sharedReviews.clear();
     sessionApprovals.clear();
+    sessionResults.clear();
   };
 }
-async function reviewAndReply(context, client, config, request, parentSignal, overrides, startedAt, sharedReviews, sessionApprovals, sharedReviewSignal) {
+async function reviewAndReply(context, client, config, request, parentSignal, overrides, startedAt, sharedReviews, sessionApprovals, sessionResults, sharedReviewSignal) {
   const input = await collectReviewInput(context, request, config.userMessageCount);
   if (parentSignal.aborted)
     return;
-  const policyDecision = applyDeterministicPolicy(input);
+  const policyDecision = applyDeterministicPolicy(input, {
+    sshKeyGuard: config.sshKeyGuard,
+    readOnlyRoots: config.readOnlyRoots
+  });
   const approvalKey = reusableApprovalKey(config, request, input);
-  const cachedDecision = !policyDecision && approvalKey && sessionApprovals.has(approvalKey) ? {
+  const resultKey = config.sessionResultCache && !hasSensitiveTarget(input) ? concurrentReviewKey(request, input) : undefined;
+  const sessionApprovalDecision = approvalKey && sessionApprovals.has(approvalKey) ? {
     kind: "allow",
     reasonCode: "session_approval_reused",
     reason: "Reuses an approved narrow pattern from this session."
   } : undefined;
-  const reviewKey = concurrentReviewKey(request, input);
+  const cachedDecision = !policyDecision ? sessionApprovalDecision ?? (resultKey ? sessionResults.get(resultKey) : undefined) : undefined;
+  const reviewKey = resultKey ?? concurrentReviewKey(request, input);
   let shared = sharedReviews.get(reviewKey);
   if (!policyDecision && !cachedDecision && !shared) {
     shared = modelDecision(context, client, config, input, sharedReviewSignal);
@@ -9128,9 +9369,12 @@ async function reviewAndReply(context, client, config, request, parentSignal, ov
   if (approvalKey && (decision.kind === "allow" || decision.kind === "allow_session")) {
     sessionApprovals.add(approvalKey);
   }
+  if (resultKey && (decision.kind === "allow" || decision.kind === "allow_session")) {
+    sessionResults.set(resultKey, decision);
+  }
   overrides.onDecision?.(request, decision, config.shadow);
   if (config.shadow) {
-    writeDecision(config, request, startedAt, decision, decisionSource(policyDecision, cachedDecision));
+    writeDecision(config, request, startedAt, decision, decisionSource(policyDecision, cachedDecision), undefined, undefined, input.request.toolName);
     return;
   }
   const pending = await isRequestPending(context, request);
@@ -9144,7 +9388,7 @@ async function reviewAndReply(context, client, config, request, parentSignal, ov
       reply,
       protocol: request.protocol
     });
-    writeDecision(config, request, startedAt, decision, decisionSource(policyDecision, cachedDecision), result, reply === "always" ? "session" : "once");
+    writeDecision(config, request, startedAt, decision, decisionSource(policyDecision, cachedDecision), result, reply === "always" ? "session" : "once", input.request.toolName);
     return;
   }
   const result = await client.reply({
@@ -9155,7 +9399,7 @@ async function reviewAndReply(context, client, config, request, parentSignal, ov
     protocol: request.protocol
   });
   context.showToast?.({ title: "Blocked", message: decision.reason, variant: "warning", duration: 4000 });
-  writeDecision(config, request, startedAt, decision, decisionSource(policyDecision, cachedDecision), result);
+  writeDecision(config, request, startedAt, decision, decisionSource(policyDecision, cachedDecision), result, undefined, input.request.toolName);
   if (result === "replied")
     context.resumeAfterDenial?.(request.sessionID, decision.reason);
 }
@@ -9184,7 +9428,7 @@ function eligibleForSessionApproval(config, request, input) {
     return false;
   if ([...request.resources, ...request.always].some((value) => isSensitiveTarget(value)))
     return false;
-  if (["read", "glob", "grep", "list", "lsp"].includes(request.action))
+  if (isReadOnlyAction(request.action))
     return true;
   if (request.action !== "shell" && request.action !== "bash")
     return false;
@@ -9208,11 +9452,8 @@ function isBroadPattern(pattern) {
   const value = pattern.trim();
   return !value || value === "*" || value === "**" || /^[\\/]?(?:tmp|home|Users)[\\/][*?]+$/i.test(value) || /^[*?]/.test(value) || /\*\*/.test(value) || /^(?:git|npm|pnpm|yarn|bun|cargo|go|sudo|rm)\s+[*?]+$/i.test(value);
 }
-function isSensitiveTarget(value) {
-  return /(?:^|[\\/])(?:\.ssh|\.aws|\.gnupg|Keychains?|credentials?|tokens?)(?:[\\/]|$)|(?:^|[\\/])\.env(?:\.|$)/i.test(value);
-}
-function writeDecision(config, request, startedAt, decision, source, replyResult, approvalScope) {
-  writeDiagnostic(config.diagnosticsPath, {
+function writeDecision(config, request, startedAt, decision, source, replyResult, approvalScope, toolName) {
+  writeDiagnostic(config, {
     timestamp: new Date().toISOString(),
     requestID: request.id,
     sessionID: request.sessionID,
@@ -9226,13 +9467,14 @@ function writeDecision(config, request, startedAt, decision, source, replyResult
     reasonCode: decision.reasonCode,
     reason: decision.reason,
     shadow: config.shadow,
+    ...toolName ? { toolName } : {},
     ...replyResult ? { replyResult } : {},
     ...approvalScope ? { approvalScope } : {}
   });
 }
 function writeFailure(config, request, startedAt, error) {
   const described = describeError(error);
-  writeDiagnostic(config.diagnosticsPath, {
+  writeDiagnostic(config, {
     timestamp: new Date().toISOString(),
     requestID: request.id,
     sessionID: request.sessionID,
@@ -9250,21 +9492,22 @@ function writeFailure(config, request, startedAt, error) {
   });
 }
 function writeReceived(config, request) {
-  writeDiagnostic(config.diagnosticsPath, {
+  writeDiagnostic(config, {
     timestamp: new Date().toISOString(),
     event: "request_received",
     requestID: request.id,
     sessionID: request.sessionID,
     protocol: request.protocol,
     action: request.action,
-    resourceCount: request.resources.length
+    resourceCount: request.resources.length,
+    resourcesSample: request.resources.slice(0, 3).map((resource) => resource.slice(0, 160))
   });
 }
 function cancelReview(config, inFlight, requestID) {
   const controller = inFlight.get(requestID);
   if (!controller || controller.signal.aborted)
     return;
-  writeDiagnostic(config.diagnosticsPath, {
+  writeDiagnostic(config, {
     timestamp: new Date().toISOString(),
     event: "request_cancelled",
     requestID
@@ -9295,14 +9538,14 @@ async function modelDecision(context, client, config, input, parentSignal) {
       ...model.variant ? { variant: model.variant } : {},
       attempt: index + 1
     };
-    writeDiagnostic(config.diagnosticsPath, {
+    writeDiagnostic(config, {
       ...diagnostic,
       timestamp: new Date().toISOString(),
       event: "model_attempt"
     });
     try {
       const decision = await singleModelDecision(client, config, input, parentSignal, model);
-      writeDiagnostic(config.diagnosticsPath, {
+      writeDiagnostic(config, {
         ...diagnostic,
         timestamp: new Date().toISOString(),
         event: "model_decision",
@@ -9312,7 +9555,7 @@ async function modelDecision(context, client, config, input, parentSignal) {
     } catch (error) {
       if (parentSignal.aborted)
         throw error;
-      writeDiagnostic(config.diagnosticsPath, {
+      writeDiagnostic(config, {
         ...diagnostic,
         timestamp: new Date().toISOString(),
         event: "model_failure",

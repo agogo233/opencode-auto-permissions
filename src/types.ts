@@ -30,6 +30,7 @@ export interface ReviewInput {
     resources: string[]
     sessionPatterns: string[]
     toolInput?: unknown
+    toolName?: string
   }
   context: {
     rootSessionID: string

@@ -1,8 +1,22 @@
 import type { ReviewModel } from "./types.ts"
 import { defaultDiagnosticsPath } from "./diagnostics.ts"
+import { homedir } from "node:os"
+import { join } from "node:path"
 
 const DEFAULT_TIMEOUT_MS = 30_000
 const DEFAULT_USER_MESSAGE_COUNT = 8
+const DEFAULT_RETAIN_DAYS = 30
+const DEFAULT_MAX_MB = 100
+
+export const DEFAULT_READONLY_ROOTS = [
+  "/tmp",
+  "~/.cache",
+  "~/go/pkg/mod",
+  "~/.bun/install/cache",
+  "~/.local/share/opencode-task-monitor",
+  "~/.local/share/opencode-working-memory",
+  "~/.local/state/opencode/auto-permissions",
+]
 
 export interface Config {
   model: ReviewModel | undefined
@@ -12,8 +26,13 @@ export interface Config {
   userMessageCount: number
   shadow: boolean
   sessionApprovals: boolean
+  sessionResultCache: boolean
+  sshKeyGuard: boolean
+  readOnlyRoots: string[]
   runtime: "auto" | "stable" | "v2"
   diagnosticsPath: string | undefined
+  retainDays: number
+  maxBytes: number
 }
 
 export function parseConfig(options: Readonly<Record<string, unknown>>): Config {
@@ -35,8 +54,13 @@ export function parseConfig(options: Readonly<Record<string, unknown>>): Config 
     ),
     shadow: options.shadow === true,
     sessionApprovals: options.sessionApprovals !== false,
+    sessionResultCache: options.sessionResultCache !== false,
+    sshKeyGuard: options.sshKeyGuard !== false,
+    readOnlyRoots: parseReadOnlyRoots(options.readOnlyRoots),
     runtime: parseRuntime(options.runtime),
     diagnosticsPath: parseDiagnosticsPath(options.debug),
+    retainDays: boundedInteger(options.retainDays, DEFAULT_RETAIN_DAYS, 1, 365, "retainDays"),
+    maxBytes: boundedInteger(options.maxMb, DEFAULT_MAX_MB, 1, 2048, "maxMb") * 1024 * 1024,
   }
 }
 
@@ -72,6 +96,19 @@ function parseRuntime(value: unknown): Config["runtime"] {
   if (value === undefined) return "auto"
   if (value === "auto" || value === "stable" || value === "v2") return value
   throw new Error('Auto Permissions runtime must be "auto", "stable", or "v2"')
+}
+
+function parseReadOnlyRoots(value: unknown): string[] {
+  if (value === false) return []
+  if (value === undefined) return DEFAULT_READONLY_ROOTS.map(expandHome)
+  if (Array.isArray(value) && value.every((item) => typeof item === "string" && item.trim())) {
+    return value.map((item) => expandHome((item as string).trim()))
+  }
+  throw new Error("Auto Permissions readOnlyRoots must be an array of paths or false")
+}
+
+function expandHome(value: string): string {
+  return value === "~" || value.startsWith("~/") ? join(homedir(), value.slice(1)) : value
 }
 
 function boundedInteger(

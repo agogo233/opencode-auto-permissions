@@ -2,7 +2,10 @@ import { describe, expect, test } from "bun:test"
 import { installReviewer } from "../src/reviewer.ts"
 import type { PermissionRequest, ReviewerClient, RuntimeContext } from "../src/types.ts"
 
-function harness(options: Record<string, unknown> = { model: "cloudflare-workers-ai/@cf/deepseek-ai/deepseek-v4-flash-0731" }) {
+function harness(
+  options: Record<string, unknown> = { model: "cloudflare-workers-ai/@cf/deepseek-ai/deepseek-v4-flash-0731" },
+  toolPartName = "shell",
+) {
   const handlers = new Map<string, Set<(event: unknown) => void>>()
   const requests: PermissionRequest[] = []
   const replies: Parameters<ReviewerClient["reply"]>[0][] = []
@@ -44,7 +47,7 @@ function harness(options: Record<string, unknown> = { model: "cloudflare-workers
                   {
                     id: "call_1",
                     type: "tool",
-                    name: "shell",
+                    name: toolPartName,
                     state: { status: "running", input: { command }, structured: {}, content: [] },
                     time: { created: 2 },
                   },
@@ -65,7 +68,7 @@ function harness(options: Record<string, unknown> = { model: "cloudflare-workers
                     {
                       id: "call_1",
                       type: "tool",
-                      name: "shell",
+                      name: toolPartName,
                       state: { status: "running", input: { command }, structured: {}, content: [] },
                       time: { created: 2 },
                     },
@@ -309,6 +312,61 @@ describe("installReviewer", () => {
     dispose()
   })
 
+  test("allows a read tool confined to a configured root without model review", async () => {
+    const app = harness({ model: "a/b" }, "read")
+    let generated = 0
+    app.client.generate = async () => {
+      generated++
+      return { decision: "allow", reasonCode: "requested_read", reason: "Reads a file." }
+    }
+    app.requests.push(toolRequest("external_directory", "/tmp/notes.txt"))
+    const dispose = installReviewer(app.context, { client: app.client })
+
+    app.emit("permission.v2.asked", app.requests[0])
+    await settle()
+
+    expect(generated).toBe(0)
+    expect(app.replies.map((reply) => reply.reply)).toEqual(["once"])
+    dispose()
+  })
+
+  test("sends the request to the model when the read-only roots are disabled", async () => {
+    const app = harness({ model: "a/b", readOnlyRoots: false }, "read")
+    let generated = 0
+    app.client.generate = async () => {
+      generated++
+      return { decision: "deny", reasonCode: "not_authorized", reason: "Not authorized." }
+    }
+    app.requests.push(toolRequest("external_directory", "/tmp/notes.txt"))
+    const dispose = installReviewer(app.context, { client: app.client })
+
+    app.emit("permission.v2.asked", app.requests[0])
+    await settle()
+
+    expect(generated).toBe(1)
+    expect(app.replies.map((reply) => reply.reply)).toEqual(["reject"])
+    dispose()
+  })
+
+  test("sends non-read tools to the model even under a configured root", async () => {
+    const app = harness({ model: "a/b" }, "edit")
+    let generated = 0
+    app.client.generate = async () => {
+      generated++
+      return { decision: "allow", reasonCode: "requested_edit", reason: "Edits a file." }
+    }
+    app.requests.push(toolRequest("external_directory", "/tmp/notes.txt"))
+    const dispose = installReviewer(app.context, { client: app.client })
+
+    app.emit("permission.v2.asked", app.requests[0])
+    await settle()
+
+    expect(generated).toBe(1)
+    expect(app.replies.map((reply) => reply.reply)).toEqual(["once"])
+    dispose()
+  })
+
+
   test("reuses an approved narrow pattern without another model call", async () => {
     const app = harness()
     let reviews = 0
@@ -360,6 +418,147 @@ describe("installReviewer", () => {
     dispose()
   })
 
+  test("reuses a model allow result for identical once-only requests", async () => {
+    const app = harness()
+    let reviews = 0
+    app.client.generate = async () => {
+      reviews++
+      return { decision: "allow", reasonCode: "requested_fetch", reason: "The fetch is approved." }
+    }
+    const first = toolRequest("webfetch", "https://example.com")
+    first.always = []
+    app.requests.push(first)
+    const dispose = installReviewer(app.context, { client: app.client })
+
+    app.emit("permission.v2.asked", first)
+    await settle()
+    const second = toolRequest("webfetch", "https://example.com")
+    second.id = "per_2"
+    second.always = []
+    app.requests.push(second)
+    app.emit("permission.v2.asked", second)
+    await settle()
+
+    expect(reviews).toBe(1)
+    expect(app.replies.map((reply) => reply.requestID)).toEqual(["per_1", "per_2"])
+    dispose()
+  })
+
+  test("does not reuse a model deny result for repeated requests", async () => {
+    const app = harness()
+    let reviews = 0
+    app.client.generate = async () => {
+      reviews++
+      return { decision: "deny", reasonCode: "missing_authorization", reason: "Authorization is missing; continue with a safer alternative." }
+    }
+    const first = toolRequest("webfetch", "https://example.com")
+    first.always = []
+    app.requests.push(first)
+    const dispose = installReviewer(app.context, { client: app.client })
+
+    app.emit("permission.v2.asked", first)
+    await settle()
+    const second = toolRequest("webfetch", "https://example.com")
+    second.id = "per_2"
+    second.always = []
+    app.requests.push(second)
+    app.emit("permission.v2.asked", second)
+    await settle()
+
+    expect(reviews).toBe(2)
+    dispose()
+  })
+
+  test("can disable the session result cache", async () => {
+    const app = harness({ model: "cloudflare-workers-ai/@cf/deepseek-ai/deepseek-v4-flash-0731", sessionResultCache: false })
+    let reviews = 0
+    app.client.generate = async () => {
+      reviews++
+      return { decision: "allow", reasonCode: "requested_fetch", reason: "The fetch is approved." }
+    }
+    const first = toolRequest("webfetch", "https://example.com")
+    first.always = []
+    app.requests.push(first)
+    const dispose = installReviewer(app.context, { client: app.client })
+
+    app.emit("permission.v2.asked", first)
+    await settle()
+    const second = toolRequest("webfetch", "https://example.com")
+    second.id = "per_2"
+    second.always = []
+    app.requests.push(second)
+    app.emit("permission.v2.asked", second)
+    await settle()
+
+    expect(reviews).toBe(2)
+    expect(app.replies.map((reply) => reply.requestID)).toEqual(["per_1", "per_2"])
+    dispose()
+  })
+
+  test("allows read-only actions via policy without a model call", async () => {
+    const app = harness()
+    let reviews = 0
+    app.client.generate = async () => {
+      reviews++
+      return { decision: "allow", reasonCode: "unreachable", reason: "Should not be called." }
+    }
+    app.requests.push(toolRequest("read", "src/index.ts"))
+    const dispose = installReviewer(app.context, { client: app.client })
+
+    app.emit("permission.v2.asked", app.requests[0])
+    await settle()
+
+    expect(reviews).toBe(0)
+    expect(app.replies).toEqual([
+      { sessionID: "ses_root", requestID: "per_1", reply: "once", protocol: "v2" },
+    ])
+    dispose()
+  })
+
+  test("still reviews read-only actions against sensitive targets", async () => {
+    const app = harness()
+    let reviews = 0
+    app.client.generate = async () => {
+      reviews++
+      return { decision: "allow", reasonCode: "requested_secret", reason: "Explicitly requested secret." }
+    }
+    app.requests.push(toolRequest("read", "/repo/.env"))
+    const dispose = installReviewer(app.context, { client: app.client })
+
+    app.emit("permission.v2.asked", app.requests[0])
+    await settle()
+
+    expect(reviews).toBe(1)
+    expect(app.replies).toEqual([
+      { sessionID: "ses_root", requestID: "per_1", reply: "once", protocol: "v2" },
+    ])
+    dispose()
+  })
+
+  test("does not cache allow results for sensitive targets", async () => {
+    const app = harness()
+    let reviews = 0
+    app.client.generate = async () => {
+      reviews++
+      return { decision: "allow", reasonCode: "requested_secret", reason: "Explicitly requested secret." }
+    }
+    const first = toolRequest("read", "/repo/.env")
+    app.requests.push(first)
+    const dispose = installReviewer(app.context, { client: app.client })
+
+    app.emit("permission.v2.asked", first)
+    await settle()
+    const second = toolRequest("read", "/repo/.env")
+    second.id = "per_2"
+    app.requests.push(second)
+    app.emit("permission.v2.asked", second)
+    await settle()
+
+    expect(reviews).toBe(2)
+    expect(app.replies.map((reply) => reply.requestID)).toEqual(["per_1", "per_2"])
+    dispose()
+  })
+
   test.each([
     { command: "git push origin feature", always: ["git push origin feature"] },
     { command: "git fetch origin", always: ["*"] },
@@ -403,7 +602,7 @@ describe("installReviewer", () => {
   })
 
   test.each([
-    { action: "read", resource: "/home/user/.ssh/id_ed25519" },
+    { action: "read", resource: "/home/user/.ssh/config" },
     { action: "shell", resource: "cat /repo/.env" },
   ])("keeps credential-sensitive $action approval one-time", async ({ action, resource }) => {
     const app = harness()
@@ -421,6 +620,25 @@ describe("installReviewer", () => {
     await settle()
 
     expect(app.replies[0]?.reply).toBe("once")
+    dispose()
+  })
+
+  test("rejects read access to SSH key files without model review", async () => {
+    const app = harness()
+    let reviews = 0
+    app.client.generate = async () => {
+      reviews++
+      return { decision: "allow_session", reasonCode: "unreachable", reason: "Should not be called." }
+    }
+    const pending = toolRequest("read", "/home/user/.ssh/id_ed25519")
+    app.requests.push(pending)
+    const dispose = installReviewer(app.context, { client: app.client })
+
+    app.emit("permission.v2.asked", pending)
+    await settle()
+
+    expect(reviews).toBe(0)
+    expect(app.replies[0]).toMatchObject({ reply: "reject" })
     dispose()
   })
 

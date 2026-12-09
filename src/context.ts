@@ -85,7 +85,7 @@ export async function collectReviewInput(
       resources: [...request.resources],
       sessionPatterns: [...request.always],
       ...(request.source?.type === "tool"
-        ? { toolInput: findToolInput(context, request.sessionID, request.source.messageID, request.source.callID) }
+        ? toolCallFields(context, request.sessionID, request.source.messageID, request.source.callID)
         : {}),
     },
     context: {
@@ -128,29 +128,28 @@ export async function isRequestPending(context: RuntimeContext, request: Permiss
   return context.data.session.permission.list(request.sessionID)?.some((item) => item.id === request.id) ?? false
 }
 
-function findToolInput(
+function toolCallFields(
   context: RuntimeContext,
   sessionID: string,
   messageID: string,
   callID: string,
-): unknown {
+): { toolInput?: unknown; toolName?: string } {
+  const fields: { toolInput?: unknown; toolName?: string } = {}
   const message = context.data.session.message.get(sessionID, messageID)
-  if (!isRecord(message)) return undefined
+  if (!isRecord(message)) return fields
 
-  if (message.type === "assistant" && Array.isArray(message.content)) {
-    const tool = message.content.find(
-      (item) => isRecord(item) && item.type === "tool" && (item.id === callID || item.callID === callID),
-    )
-    if (isRecord(tool) && isRecord(tool.state)) return tool.state.input
-  }
+  const isPart = (item: unknown) =>
+    isRecord(item) && item.type === "tool" && (item.id === callID || item.callID === callID)
+  const tool =
+    (message.type === "assistant" && Array.isArray(message.content) && message.content.find(isPart)) ||
+    (isRecord(message.info) && message.info.role === "assistant" && Array.isArray(message.parts) &&
+      message.parts.find(isPart))
+  if (!isRecord(tool)) return fields
 
-  if (isRecord(message.info) && message.info.role === "assistant" && Array.isArray(message.parts)) {
-    const tool = message.parts.find(
-      (part) => isRecord(part) && part.type === "tool" && (part.callID === callID || part.id === callID),
-    )
-    if (isRecord(tool) && isRecord(tool.state)) return tool.state.input
-  }
-  return undefined
+  const name = typeof tool.name === "string" ? tool.name : typeof tool.tool === "string" ? tool.tool : undefined
+  if (name) fields.toolName = name
+  if (isRecord(tool.state)) fields.toolInput = tool.state.input
+  return fields
 }
 
 function directory(context: RuntimeContext): string | undefined {
